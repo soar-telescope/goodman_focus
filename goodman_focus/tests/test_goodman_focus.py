@@ -7,6 +7,7 @@ import os
 from astropy.io import fits
 from astropy.modeling import models
 from unittest import TestCase
+from unittest.mock import patch
 from ccdproc import CCDData
 
 from ..goodman_focus import GoodmanFocus
@@ -103,6 +104,45 @@ class GetPeaksTest(TestCase):
         # of them
         self.assertLessEqual(len(peaks), number_of_peaks)
         self.assertAlmostEqual(mean_fwhm, np.mean(set_fwhms), delta=0.1)
+
+    def _fit_widths(self, widths, sigma):
+        # Keep the peaks far apart so that each fit recovers one known width.
+        x_axis = np.arange(200 * len(widths))
+        peaks = 100 + 200 * np.arange(len(widths))
+        profile = sum(models.Gaussian1D(amplitude=500, mean=peak, stddev=width)(x_axis)
+                      for peak, width in zip(peaks, widths))
+        return get_fwhm(peaks=peaks,
+                        values=profile[peaks],
+                        x_axis=x_axis,
+                        profile=profile,
+                        model=models.Gaussian1D(),
+                        sigma=sigma,
+                        maxiter=1)
+
+    def test_mean_excludes_clipped_width(self):
+        result = self._fit_widths([2, 3, 10], sigma=1)
+        expected = np.mean([models.Gaussian1D(stddev=w).fwhm for w in (2, 3)])
+        self.assertAlmostEqual(result, expected, delta=0.001)
+
+    def test_no_usable_width_after_clipping(self):
+        # Both widths lie one standard deviation from their median.
+        self.assertIsNone(self._fit_widths([2, 10], sigma=0.5))
+
+    def test_focus_data_skips_image_without_peaks(self):
+        self.ccd.header['CAM_FOC'] = 1
+        self.ccd.data.fill(0)
+        good = self.ccd.copy()
+        good.header['CAM_FOC'] = 2
+        line = models.Gaussian1D(amplitude=500, mean=500, stddev=5)
+        good.data[:] = line(np.arange(good.data.shape[1]))
+
+        group = pandas.DataFrame({'file': ['blank.fits', 'good.fits']})
+        with patch.object(CCDData, 'read', side_effect=[self.ccd, good]):
+            result = GoodmanFocus().get_focus_data(group)
+
+        self.assertEqual(result['file'].tolist(), ['good.fits'])
+        self.assertEqual(result['focus'].tolist(), [2])
+        self.assertAlmostEqual(result['fwhm'].iloc[0], line.fwhm, delta=0.001)
 
 
 class GoodmanFocusTests(TestCase):
